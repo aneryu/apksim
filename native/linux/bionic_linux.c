@@ -1542,6 +1542,8 @@ void *bionic_lookup(const char *name) {
   if (graphics) return graphics;
   void *assets = assets_lookup(name);
   if (assets) return assets;
+  void *aconfig = aconfig_lookup(name);
+  if (aconfig) return aconfig;
   void *looper = alooper_lookup(name);
   if (looper) return looper;
   void *atrace = atrace_lookup(name);
