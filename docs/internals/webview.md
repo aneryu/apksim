@@ -817,3 +817,18 @@ separately with `--peer`. It delays the library's first write, reads the three-m
 a caller's pipe before writing its script in two parts. It repeats with both ends copied by number,
 replaces each end using `Os.dup2`, then reads a four-byte header before submitting a four-byte script
 while the writer stays open. `crossapp-check.py` also sends a pipe to the peer.
+
+## Experimental Chromium Android WebView provider (#1403)
+`experimental/android-webview/` holds an opt-in, Apple Silicon macOS-first experiment that loads a locally supplied arm64
+`com.android.webview` APK for Chromium compatibility without touching the default `WKWebView` / `WebKitGTK` backends or
+`work/apksim.jar`. It activates only when `./apksim` is passed `--jvm -Dapksim.experimental.androidWebView.path=...`
+outside `beam`, running cold against `work/experimental/android-webview/classes` and its own
+`work/experimental/android-webview/android-all-flat.jar` (built by `experimental/android-webview/build.sh` and
+`framework.sh`). Minimal gated hooks live in `apksim`, `ElfLoader` / `native/elfloader.c` / `native/externaltex.c`,
+`InstallState`, `SimRunner`, `SysFiles`, and `TestActivities` (`bindIsolatedService` delegation via `MethodHandle`, zero
+classloading when disabled).
+- **Offline demo only:** `experimental/android-webview/check.py` verifies package lookup, isolated renderer binding over
+  `SCM_RIGHTS` (`Rights`, `RemoteBinders`, `RemoteFds`), `@JavascriptInterface`, `CookieManager`, rendered pixels, tap,
+  text input, scroll, and teardown against a SHA-256-verified provider APK.
+- **Not done:** Network isolation for Chromium's own network stack is follow-up work before wider or online use, no public
+  CLI flag is exposed, and the renderer JVM shares the host user without Android UID isolation.
