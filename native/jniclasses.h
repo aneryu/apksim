@@ -6,6 +6,7 @@
 #include <jni.h>
 #include <stdio.h>
 #include <string.h>
+#include "jninullguard.h"
 
 // The loader of the library whose JNI_OnLoad this thread runs, NULL when it runs none (nativeOnLoad sets it).
 static __thread jobject onload_loader;
@@ -75,5 +76,6 @@ static int jni_classes_install(JNIEnv *env, jclass elf_loader, struct JNINativeI
   jni_classes.hotspot_find = table->FindClass;
   table->FindClass = s_find_class;
   table->NewObjectArray = s_new_object_array;
+  jni_null_guard_install(env, table);
   return 1;
 }
