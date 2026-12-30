@@ -180,19 +180,21 @@ public final class DevicePaths {
 
   /**
    * The folder behind {@code /apex/com.android.conscrypt/cacerts} and {@code /system/etc/security/cacerts}, where native
-   * TLS code finds the certificate authorities a device trusts: dart:io's (every request of a Flutter app failed with
-   * "Failed to find root cert cache"), curl's, Go's. A PEM file for each the JVM trusts, which Java's TLS here goes by
-   * too, and for each of --network-trust's. Called by devicepaths.c at the first call on either path, on the app's own
-   * thread; null leaves the paths missing. Made once for an APK and a JVM's list (about 60 ms), but with
-   * --network-trust, or where the APK's cache cannot be written (beam), for this process.
+   * TLS code and Chromium's {@code X509Util} find the certificate authorities a device trusts: dart:io's (every request
+   * of a Flutter app failed with "Failed to find root cert cache"), curl's, Go's, and Android WebView's known-root
+   * check. A PEM file for each the JVM trusts, which Java's TLS here goes by too, and for each of --network-trust's.
+   * Called by devicepaths.c at the first call on either path, on the app's own thread, or by {@link SysFiles#map}; null
+   * leaves the paths missing. Made once for an APK and a JVM's list (about 60 ms), but with --network-trust, or where
+   * the APK's cache cannot be written (beam), for this process.
    */
-  private static String cacerts() {
+  static String cacerts() {
     try {
       Path roots = Path.of(System.getProperty("java.home"), "lib", "security", "cacerts").toRealPath();
       java.util.List<java.security.cert.X509Certificate> trusted = dev.apksim.net.Net.trustedCertificates();
       String name = "cacerts-1-" + Long.toHexString(Files.size(roots)) + "-" + Long.toHexString(Files.getLastModifiedTime(roots).toMillis());
-      if (trusted.isEmpty()) {
-        Path kept = Path.of(System.getProperty("apksim.cache"), name);
+      String cache = System.getProperty("apksim.cache");
+      if (trusted.isEmpty() && cache != null && !cache.isEmpty()) {
+        Path kept = Path.of(cache, name);
         if (Files.isDirectory(kept)) return kept.toAbsolutePath().toString();
         try {
           return writeCacerts(roots, trusted, kept);
@@ -200,29 +202,66 @@ public final class DevicePaths {
           // the scratch folder then
         }
       }
-      return writeCacerts(roots, trusted, Storage.scratch().resolve(name));
+      Path fallback = Storage.scratch().resolve(name);
+      if (trusted.isEmpty() && Files.isDirectory(fallback)) return fallback.toAbsolutePath().toString();
+      return writeCacerts(roots, trusted, fallback);
     } catch (Exception | LinkageError e) {
       System.err.println("[apksim] no certificate authorities for native code: " + e);
       return null;
     }
   }
 
-  private static String writeCacerts(Path roots, java.util.List<java.security.cert.X509Certificate> more, Path folder) throws Exception {
-    java.util.Set<java.security.cert.Certificate> all = new java.util.LinkedHashSet<>(more);
+  /**
+   * System CA certificates keyed by Android's OpenSSL subject-hash file name ({@code <hash>.<index>}), in the same
+   * deterministic order that {@link #cacerts()} writes them on disk, so {@link SimCaStore} ({@code AndroidCAStore}) and
+   * {@code /system/etc/security/cacerts} agree on every alias and file name.
+   */
+  static java.util.Map<String, java.security.cert.X509Certificate> systemCacerts() throws Exception {
+    Path roots = Path.of(System.getProperty("java.home"), "lib", "security", "cacerts").toRealPath();
+    return loadCacerts(roots, dev.apksim.net.Net.trustedCertificates());
+  }
+
+  private static java.util.Map<String, java.security.cert.X509Certificate> loadCacerts(
+      Path roots, java.util.List<java.security.cert.X509Certificate> more) throws Exception {
+    java.util.List<java.security.cert.X509Certificate> unique = new java.util.ArrayList<>();
+    java.util.Set<java.security.cert.X509Certificate> seen = new java.util.LinkedHashSet<>();
+    for (java.security.cert.X509Certificate x : more) {
+      if (x != null && seen.add(x)) unique.add(x);
+    }
     // SUN's "JKS" reads a PKCS12 file too; by name, as an app may have put a provider of its own first.
     java.security.KeyStore ks = java.security.KeyStore.getInstance("JKS", "SUN");
     try (java.io.InputStream in = Files.newInputStream(roots)) {
       ks.load(in, null);
     }
-    for (String alias : java.util.Collections.list(ks.aliases())) if (ks.isCertificateEntry(alias)) all.add(ks.getCertificate(alias));
-    Path tmp = folder.resolveSibling(folder.getFileName() + Storage.tmpTag());
-    Files.createDirectories(tmp);
-    for (java.security.cert.Certificate c : all) {
-      if (!(c instanceof java.security.cert.X509Certificate x)) continue;
+    for (String alias : java.util.Collections.list(ks.aliases())) {
+      if (ks.isCertificateEntry(alias) && ks.getCertificate(alias) instanceof java.security.cert.X509Certificate x
+          && seen.add(x)) {
+        unique.add(x);
+      }
+    }
+    unique.sort((a, b) -> {
+      try {
+        return java.util.Arrays.compareUnsigned(a.getEncoded(), b.getEncoded());
+      } catch (java.security.cert.CertificateEncodingException e) {
+        return 0;
+      }
+    });
+    java.util.Map<String, java.security.cert.X509Certificate> byName = new java.util.LinkedHashMap<>();
+    for (java.security.cert.X509Certificate x : unique) {
       String hash = dev.apksim.net.DeviceCa.subjectHashOld(x);
       int n = 0;
-      while (Files.exists(tmp.resolve(hash + "." + n))) n++;  // two of one name: .0, .1
-      Files.writeString(tmp.resolve(hash + "." + n), dev.apksim.net.DeviceCa.pem(x.getEncoded()));
+      while (byName.containsKey(hash + "." + n)) n++;  // two of one name: .0, .1
+      byName.put(hash + "." + n, x);
+    }
+    return byName;
+  }
+
+  private static String writeCacerts(Path roots, java.util.List<java.security.cert.X509Certificate> more, Path folder) throws Exception {
+    java.util.Map<String, java.security.cert.X509Certificate> byName = loadCacerts(roots, more);
+    Path tmp = folder.resolveSibling(folder.getFileName() + Storage.tmpTag());
+    Files.createDirectories(tmp);
+    for (java.util.Map.Entry<String, java.security.cert.X509Certificate> e : byName.entrySet()) {
+      Files.writeString(tmp.resolve(e.getKey()), dev.apksim.net.DeviceCa.pem(e.getValue().getEncoded()));
     }
     try {
       Files.move(tmp, folder, java.nio.file.StandardCopyOption.ATOMIC_MOVE);

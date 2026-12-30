@@ -33,6 +33,8 @@ public final class SysFiles {
       String cmd = System.getProperty("apksim.experimental.androidWebView.command");
       if (cmd != null) return cmd;
     }
+    String ca = mapCacerts(path);
+    if (ca != null) return ca;
     if (path.startsWith("/proc/")) return DevicePaths.servesProc() ? path : cmdline(path);
     if (!any || !path.startsWith("/sys/")) return path;
     Path p = FILES.get(path);
@@ -44,6 +46,23 @@ public final class SysFiles {
       }
     }
     return p == null ? path : p.toString();
+  }
+
+  private static final String[] CACERTS_PREFIXES = {
+      "/system/etc/security/cacerts",
+      "/apex/com.android.conscrypt/cacerts",
+      // App/WebView DEX building System.getenv("ANDROID_ROOT") + "/etc/security/cacerts" when ANDROID_ROOT is unset.
+      "null/etc/security/cacerts",
+  };
+
+  private static String mapCacerts(String path) {
+    for (String prefix : CACERTS_PREFIXES) {
+      if (path.equals(prefix) || (path.startsWith(prefix) && path.charAt(prefix.length()) == '/')) {
+        String dir = DevicePaths.cacerts();
+        return dir == null ? null : dir + path.substring(prefix.length());
+      }
+    }
+    return null;
   }
 
   private static Path cmdline;

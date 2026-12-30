@@ -138,7 +138,14 @@ live changes. DataSlotTest covers both restarts, repeated opens, corrupt images 
   JVM trusts, as for Java's TLS here, and `--network-trust`'s certificates. Made at the first call on either path, so a launch that never looks pays nothing, and kept
   in the APK's cache folder (`cacerts-1-SIZE-TIME` of the JVM's list), or in the scratch folder with `--network-trust` or where the cache cannot be written.
   On a Mac they are for reading, as a device's (EROFS to a change), so that what an app tries there does not stay for later launches.
-  `CaFolderTest`; `flutter-check.py` `https_untrusted` and `https`, against a local server with a throwaway CA. Not done: the KeyStore type `AndroidCAStore`; in the Linux image, where CI runs the two ("Flutter in CI" in scripts-docs-ci.md), an app can change the folder.
+  `CaFolderTest`; `flutter-check.py` `https_untrusted` and `https`, against a local server with a throwaway CA.
+  `SimCaStore` (registered by `SimKeyStore.install()`) also exposes the same system CAs through the read-only
+  `AndroidCAStore` `KeyStore` type under `system:<hash>.<index>` aliases, and `SysFiles.map` maps
+  `/system/etc/security/cacerts`, `/apex/com.android.conscrypt/cacerts`, and `null/etc/security/cacerts` (when DEX
+  builds `System.getenv("ANDROID_ROOT") + "/etc/security/cacerts"` without `ANDROID_ROOT` in the host environment, as
+  Chromium's `X509Util` does) to `DevicePaths.cacerts()`. Checked by `SimKeyStoreCheck` (#17). Not done: user-added
+  `user:*` entries in `AndroidCAStore`; in the Linux image, where CI runs the two ("Flutter in CI" in
+  scripts-docs-ci.md), an app can change the folder.
 - The time zones, the same library (`DevicePaths.tzdata`, `tz_path`): `/apex/com.android.tzdata/etc/tz/tzdata` and `/system/usr/share/zoneinfo/tzdata` are
   the host's `/usr/share/zoneinfo` in Android's one file (the format is in bionic's `libc/tzcode/bionic.cpp`; Swift's Foundation reads the second path, Go's
   `time` and Rust's `chrono` have it too), where native code with time zone code of its own finds a zone by its name. Without it Swift's Foundation has no

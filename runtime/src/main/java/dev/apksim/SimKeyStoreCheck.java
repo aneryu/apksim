@@ -480,6 +480,45 @@ final class SimKeyStoreCheck {
       SimKeyStore.shared = false;
       Files.deleteIfExists(backing.resolveSibling(backing.getFileName() + ".lock"));
     }
+    // 17. AndroidCAStore exposes the JVM's system CAs under system:<hash>.<n>, matching SysFiles.map cacerts
+    Path caCache = Files.createTempDirectory("simkeystore-ca-");
+    String prevCache = System.getProperty("apksim.cache");
+    System.setProperty("apksim.cache", caCache.toString());
+    try {
+      KeyStore ca = KeyStore.getInstance("AndroidCAStore");
+      ca.load(null);
+      List<String> caAliases = Collections.list(ca.aliases());
+      expect("AndroidCAStore loads system CAs under system:<hash>.<n> aliases",
+          !caAliases.isEmpty() && caAliases.stream().allMatch(a -> a.startsWith("system:")));
+      String firstAlias = caAliases.get(0);
+      Certificate firstCert = ca.getCertificate(firstAlias);
+      expect("AndroidCAStore getCertificate and getCertificateAlias round-trip",
+          firstCert != null && firstAlias.equals(ca.getCertificateAlias(firstCert))
+              && ca.isCertificateEntry(firstAlias) && !ca.isKeyEntry(firstAlias));
+      boolean readOnly = false;
+      try {
+        ca.deleteEntry(firstAlias);
+      } catch (UnsupportedOperationException expected) {
+        readOnly = true;
+      }
+      expect("AndroidCAStore is read-only", readOnly);
+      javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance(
+          javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+      tmf.init(ca);
+      expect("TrustManagerFactory.init(AndroidCAStore) succeeds", tmf.getTrustManagers().length > 0);
+      String mappedDir = SysFiles.map("null/etc/security/cacerts");
+      String fileName = firstAlias.substring("system:".length());
+      expect("SysFiles.map maps cacerts directory with matching <hash>.<n> files",
+          mappedDir != null && Files.isRegularFile(Path.of(mappedDir, fileName))
+              && mappedDir.equals(SysFiles.map("/system/etc/security/cacerts"))
+              && mappedDir.equals(SysFiles.map("/apex/com.android.conscrypt/cacerts")));
+    } catch (Throwable t) {
+      fail("AndroidCAStore", t);
+    } finally {
+      if (prevCache == null) System.clearProperty("apksim.cache");
+      else System.setProperty("apksim.cache", prevCache);
+      Storage.deleteTree(caCache);
+    }
     } finally {
       Files.deleteIfExists(backing);
       Files.deleteIfExists(dir);

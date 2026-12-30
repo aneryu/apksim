@@ -67,6 +67,7 @@ final class SimKeyStore {
       if (installed) return;
       if (Security.getProvider("AndroidKeyStore") == null) Security.addProvider(new KeyProvider());
       if (Security.getProvider(KeyStoreCiphers.NAME) == null) Security.addProvider(new KeyStoreCiphers());
+      SimCaStore.install();
       installed = true;
     }
   }
