@@ -39,7 +39,7 @@ void events_closing(int fd);   // bionic_events.c: an eventfd or epoll fd being 
 // ---------------------------------------------------------------- numbers
 
 enum { A_AF_UNSPEC = 0, A_AF_UNIX = 1, A_AF_INET = 2, A_AF_INET6 = 10, A_AF_NETLINK = 16 };
-enum { A_SOCK_NONBLOCK = 04000, A_SOCK_CLOEXEC = 02000000, A_POLLWRNORM = 0x0100 };
+enum { A_SOCK_SEQPACKET = 5, A_SOCK_NONBLOCK = 04000, A_SOCK_CLOEXEC = 02000000, A_POLLWRNORM = 0x0100 };
 enum { A_MSG_CMSG_CLOEXEC = 0x40000000, A_SCM_MAX_FD = 253 };
 
 static int af_a2m(int a) {
@@ -236,6 +236,20 @@ static ssize_t nl_recv(int slot, void *buf, size_t n) {
 
 // ---------------------------------------------------------------- calls
 
+// macOS has no AF_UNIX SOCK_SEQPACKET (Mojo's PlatformChannel); SOCK_DGRAM preserves message boundaries and SCM_RIGHTS,
+// once its 2 KB default datagram limit and 4 KB receive queue are raised.
+static void raise_seqpacket_buffers(int fd) {
+  int send_want = 65536, recv_want = 262144, cur = 0;
+  socklen_t len = sizeof cur;
+  if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &cur, &len) == 0 && cur < send_want) {
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_want, sizeof send_want);
+  }
+  len = sizeof cur;
+  if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &cur, &len) == 0 && cur < recv_want) {
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &recv_want, sizeof recv_want);
+  }
+}
+
 void bionic_set_errno(int host);
 static int net_socket(int domain, int type, int proto) {
   int fd;
@@ -255,21 +269,25 @@ static int net_socket(int domain, int type, int proto) {
     pthread_mutex_unlock(&nl_lock);
     return fd;
   }
-  fd = socket(af_a2m(domain), type & 0xf, proto);
+  int seqpacket = domain == A_AF_UNIX && (type & 0xf) == A_SOCK_SEQPACKET;
+  fd = socket(af_a2m(domain), seqpacket ? SOCK_DGRAM : (type & 0xf), proto);
   if (fd < 0) return -1;
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+  if (seqpacket) raise_seqpacket_buffers(fd);
   if (type & A_SOCK_NONBLOCK) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
   if (type & A_SOCK_CLOEXEC) fcntl(fd, F_SETFD, FD_CLOEXEC);
   return fd;
 }
 
 static int net_socketpair(int domain, int type, int proto, int sv[2]) {
-  int r = socketpair(af_a2m(domain), type & 0xf, proto, sv);
+  int seqpacket = domain == A_AF_UNIX && (type & 0xf) == A_SOCK_SEQPACKET;
+  int r = socketpair(af_a2m(domain), seqpacket ? SOCK_DGRAM : (type & 0xf), proto, sv);
   if (r == 0) {
     for (int i = 0; i < 2; i++) {
       int one = 1;
       setsockopt(sv[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+      if (seqpacket) raise_seqpacket_buffers(sv[i]);
       if (type & A_SOCK_NONBLOCK) fcntl(sv[i], F_SETFL, fcntl(sv[i], F_GETFL) | O_NONBLOCK);
       if (type & A_SOCK_CLOEXEC) fcntl(sv[i], F_SETFD, FD_CLOEXEC);
     }
