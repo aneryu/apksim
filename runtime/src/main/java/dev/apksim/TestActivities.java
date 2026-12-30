@@ -1390,12 +1390,21 @@ public final class TestActivities {
       }
     }
 
+    private static final java.util.Set<android.content.ServiceConnection> experimentalConnections =
+        java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
     @Implementation
     protected boolean bindIsolatedService(Intent i, int flags, String instance, java.util.concurrent.Executor executor,
         android.content.ServiceConnection conn) {
       if (!Boolean.getBoolean("apksim.beamSandbox")
           && System.getProperty("apksim.experimental.androidWebView.path") != null) {
-        return delegateExperimentalIsolatedBind(i, flags, instance, executor, conn);
+        boolean bound = delegateExperimentalIsolatedBind(i, flags, instance, executor, conn);
+        if (bound && conn != null) {
+          synchronized (experimentalConnections) {
+            experimentalConnections.add(conn);
+          }
+        }
+        return bound;
       }
       return org.robolectric.util.reflector.Reflector.reflector(ContextImplReflector.class, self)
           .bindIsolatedService(i, flags, instance, executor, conn);
@@ -2206,6 +2215,11 @@ public final class TestActivities {
       // A refused connection may also hold a binding that succeeded (the same connection bound before or after); that
       // one is unbound as usual. Only a connection whose every bind was refused has nothing to call back.
       boolean wasRefused = refused.remove(connection);
+      boolean wasExperimental;
+      synchronized (ShadowSimContextImpl.experimentalConnections) {
+        wasExperimental = ShadowSimContextImpl.experimentalConnections.remove(connection);
+      }
+      if (wasExperimental) return;
       if (DesktopIpc.active) DesktopServices.unbindService(connection);
       // (Both: one connection may be bound to a service here and to another app's.)
       boolean remote = RemoteServices.unbind(connection) | (AppProcesses.on && AppProcesses.unbind(connection));

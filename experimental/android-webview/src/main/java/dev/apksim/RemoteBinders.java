@@ -188,18 +188,30 @@ final class RemoteBinders {
 
   private record EncodedPayload(byte[] bytes, boolean sentRights) {}
 
-  private record DecodedItem(int size, Object value) {}
+  private record PlacedBinder(int at, IBinder binder) {}
+
+  private record PlacedFile(int at, int id) {}
 
   private static final class DecodedPayload {
-    static final DecodedPayload EMPTY = new DecodedPayload(List.of(), List.of(), null);
+    static final DecodedPayload EMPTY =
+        new DecodedPayload(new byte[0], List.of(), List.of(), List.of(), null);
 
-    final List<DecodedItem> items;
+    final byte[] data;
+    final List<PlacedBinder> binders;
+    final List<PlacedFile> files;
     final List<Integer> transitIds;
     final Throwable error;
     private final AtomicBoolean released = new AtomicBoolean();
 
-    DecodedPayload(List<DecodedItem> items, List<Integer> transitIds, Throwable error) {
-      this.items = items;
+    DecodedPayload(
+        byte[] data,
+        List<PlacedBinder> binders,
+        List<PlacedFile> files,
+        List<Integer> transitIds,
+        Throwable error) {
+      this.data = data;
+      this.binders = binders;
+      this.files = files;
       this.transitIds = transitIds;
       this.error = error;
     }
@@ -214,19 +226,32 @@ final class RemoteBinders {
         throw new IllegalStateException("decoded payload already consumed");
       }
       boolean ok = false;
+      int placedCount = 0;
       try {
-        fillParcel(items, target);
+        ParcelBuffer buf = ShadowSimParcel.buffer(target);
+        buf.fill(data);
+        for (PlacedBinder b : binders) {
+          buf.placeBinder(b.at(), b.binder());
+        }
+        for (PlacedFile f : files) {
+          buf.placeFile(f.at(), f.id());
+          placedCount++;
+        }
         ok = true;
       } finally {
         if (!ok) {
-          RemoteFds.discardTransit(transitIds);
+          for (int i = placedCount; i < files.size(); i++) {
+            RemoteFds.sent(files.get(i).id());
+          }
         }
       }
     }
 
     void discard() {
       if (released.compareAndSet(false, true)) {
-        RemoteFds.discardTransit(transitIds);
+        for (int id : transitIds) {
+          RemoteFds.sent(id);
+        }
       }
     }
   }
@@ -694,64 +719,7 @@ final class RemoteBinders {
     }
   }
 
-  private static final byte T_NULL = 0,
-      T_INT = 1,
-      T_LONG = 2,
-      T_FLOAT = 3,
-      T_DOUBLE = 4,
-      T_STRING = 5,
-      T_BYTES = 6,
-      T_BINDER = 7,
-      T_GAP = 8,
-      T_OBJECT = 9,
-      T_BOOL = 10,
-      T_BYTE = 11,
-      T_SHORT = 12,
-      T_CHAR = 13,
-      T_FILE = 14,
-      T_FD = 41;
-
-  private static Field nativePtr, registry, data, dataSize, itemSize, itemValue;
-  private static Method getNativeObject, writeItem;
-  private static Constructor<?> newItem;
-
-  private static synchronized void reflect() throws ReflectiveOperationException {
-    if (writeItem != null) {
-      return;
-    }
-    nativePtr = Parcel.class.getDeclaredField("mNativePtr");
-    nativePtr.setAccessible(true);
-    Class<?> shadow =
-        Class.forName("org.robolectric.shadows.ShadowParcel", true, Parcel.class.getClassLoader());
-    registry = shadow.getDeclaredField("NATIVE_BYTE_BUFFER_REGISTRY");
-    registry.setAccessible(true);
-    Class<?> buffer =
-        Class.forName("org.robolectric.shadows.ShadowParcel$ByteBuffer", true, shadow.getClassLoader());
-    Class<?> item =
-        Class.forName(
-            "org.robolectric.shadows.ShadowParcel$ByteBuffer$FakeEncodedItem",
-            true,
-            shadow.getClassLoader());
-    data = buffer.getDeclaredField("data");
-    data.setAccessible(true);
-    dataSize = buffer.getDeclaredField("dataSize");
-    dataSize.setAccessible(true);
-    itemSize = item.getDeclaredField("sizeBytes");
-    itemSize.setAccessible(true);
-    itemValue = item.getDeclaredField("value");
-    itemValue.setAccessible(true);
-    newItem = item.getDeclaredConstructor(int.class, Object.class);
-    newItem.setAccessible(true);
-    writeItem = buffer.getDeclaredMethod("writeItem", item);
-    writeItem.setAccessible(true);
-    Object reg = registry.get(null);
-    getNativeObject = reg.getClass().getMethod("getNativeObject", long.class);
-  }
-
-  private static Object buffer(Parcel p) throws ReflectiveOperationException {
-    reflect();
-    return getNativeObject.invoke(registry.get(null), nativePtr.getLong(p));
-  }
+  private static final byte P_BINDER = 1, P_FILE = 2, P_FD = 3;
 
   static byte[] encode(Parcel p) {
     return encode(p, -1);
@@ -763,180 +731,65 @@ final class RemoteBinders {
 
   private static EncodedPayload encodePayload(Parcel p, int target) {
     boolean sentRights = false;
-    Object items = null;
-    int size = 0;
-    int pos = 0;
-    int currentStep = 1;
+    ParcelBuffer buf = ShadowSimParcel.buffer(p);
+    Map<Integer, ParcelBuffer.Sent> files = buf.files();
     try {
-      Object buf = buffer(p);
-      items = data.get(buf);
-      size = dataSize.getInt(buf);
       ByteArrayOutputStream bytes = new ByteArrayOutputStream();
       DataOutputStream o = new DataOutputStream(bytes);
-      while (pos < size) {
-        Object it = Array.get(items, pos);
-        if (it == null) {
-          int n = 0;
-          while (pos + n < size && Array.get(items, pos + n) == null) {
-            n++;
-          }
-          o.writeByte(T_GAP);
-          o.writeInt(n);
-          pos += n;
-          continue;
+      byte[] raw = buf.bytes();
+      o.writeInt(raw.length);
+      o.write(raw);
+      for (Map.Entry<Integer, Object> e : buf.objects().entrySet()) {
+        if (!(e.getValue() instanceof IBinder b)) continue;
+        o.writeByte(P_BINDER);
+        o.writeInt(e.getKey());
+        if (b instanceof Proxy proxy) {
+          o.writeInt(proxy.port);
+          o.writeLong(proxy.key);
+          o.writeInt(proxy.handle);
+        } else {
+          o.writeInt(port());
+          o.writeLong(KEY);
+          o.writeInt(export(b));
         }
-        int n = itemSize.getInt(it);
-        currentStep = Math.max(n, 1);
-        o.writeByte(T_OBJECT + 100);
-        o.writeInt(n);
-        Object v = itemValue.get(it);
-        RemoteFds.Ref file = RemoteFds.marked(it);
-        if (file == null) {
-          write(o, v);
-        } else if (file.path() != null) {
-          try {
-            o.writeByte(T_FILE);
-            o.writeUTF(file.path());
-            o.writeUTF(file.mode());
-            o.writeLong(file.position());
-          } finally {
-            RemoteFds.sent(file, v);
-          }
+      }
+      for (Map.Entry<Integer, ParcelBuffer.Sent> e : files.entrySet()) {
+        RemoteFds.Ref file = e.getValue().file;
+        if (file == null) continue;
+        if (file.path() != null) {
+          o.writeByte(P_FILE);
+          o.writeInt(e.getKey());
+          o.writeUTF(file.path());
+          o.writeUTF(file.mode());
+          o.writeLong(file.position());
         } else if (file != RemoteFds.UNREADABLE
             && (file == RemoteFds.NONE || Rights.hasChannel(target))) {
-          try {
-            int rawFd = RemoteFds.raw(file, (Integer) v);
-            int tag = Rights.send(target, rawFd);
-            sentRights = true;
-            o.writeByte(T_FD);
-            o.writeInt(tag);
-          } finally {
-            RemoteFds.sent(file, v);
-          }
+          int rawFd = RemoteFds.raw(file, e.getValue().id);
+          int tag = Rights.send(target, rawFd);
+          sentRights = true;
+          o.writeByte(P_FD);
+          o.writeInt(e.getKey());
+          o.writeInt(tag);
         } else {
-          RemoteFds.sent(file, v);
           throw new IllegalArgumentException(
               "a ParcelFileDescriptor of a deleted or closed file cannot go to another app");
         }
-        pos += currentStep;
       }
       o.flush();
       return new EncodedPayload(bytes.toByteArray(), sentRights);
     } catch (RuntimeException e) {
-      releaseRemainingMarked(items, pos + currentStep, size);
       throw e;
-    } catch (IOException | ReflectiveOperationException e) {
-      releaseRemainingMarked(items, pos + currentStep, size);
+    } catch (Exception e) {
       throw new IllegalStateException("cannot send this Parcel to another app: " + e, e);
-    }
-  }
-
-  private static void releaseRemainingMarked(Object items, int start, int size) {
-    if (items == null) {
-      return;
-    }
-    int pos = Math.max(start, 0);
-    while (pos < size) {
-      Object it = Array.get(items, pos);
-      if (it == null) {
-        pos++;
-        continue;
+    } finally {
+      for (ParcelBuffer.Sent sent : files.values()) {
+        if (sent.file != null) RemoteFds.sent(sent.id);
       }
-      int step = 1;
-      try {
-        step = Math.max(itemSize.getInt(it), 1);
-        RemoteFds.Ref file = RemoteFds.marked(it);
-        if (file != null) {
-          RemoteFds.sent(file, itemValue.get(it));
-        }
-      } catch (ReflectiveOperationException | RuntimeException ignored) {
-      }
-      pos += step;
-    }
-  }
-
-  private static void write(DataOutputStream o, Object v) throws IOException {
-    if (v == null) {
-      o.writeByte(T_NULL);
-    } else if (v instanceof Integer i) {
-      o.writeByte(T_INT);
-      o.writeInt(i);
-    } else if (v instanceof Long l) {
-      o.writeByte(T_LONG);
-      o.writeLong(l);
-    } else if (v instanceof Float f) {
-      o.writeByte(T_FLOAT);
-      o.writeFloat(f);
-    } else if (v instanceof Double d) {
-      o.writeByte(T_DOUBLE);
-      o.writeDouble(d);
-    } else if (v instanceof Boolean z) {
-      o.writeByte(T_BOOL);
-      o.writeBoolean(z);
-    } else if (v instanceof Byte b) {
-      o.writeByte(T_BYTE);
-      o.writeByte(b);
-    } else if (v instanceof Short s) {
-      o.writeByte(T_SHORT);
-      o.writeShort(s);
-    } else if (v instanceof Character c) {
-      o.writeByte(T_CHAR);
-      o.writeChar(c);
-    } else if (v instanceof String s) {
-      o.writeByte(T_STRING);
-      byte[] b = s.getBytes(StandardCharsets.UTF_8);
-      o.writeInt(b.length);
-      o.write(b);
-    } else if (v instanceof byte[] b) {
-      o.writeByte(T_BYTES);
-      o.writeInt(b.length);
-      o.write(b);
-    } else if (v instanceof IBinder b) {
-      o.writeByte(T_BINDER);
-      if (b instanceof Proxy p) {
-        o.writeInt(p.port);
-        o.writeLong(p.key);
-        o.writeInt(p.handle);
-      } else {
-        o.writeInt(port());
-        o.writeLong(KEY);
-        o.writeInt(export(b));
-      }
-    } else if (v instanceof FileDescriptor) {
-      throw new IllegalArgumentException(
-          "a bare file descriptor cannot go to another app (docs/multi-app.md)");
-    } else if (v instanceof Serializable) {
-      o.writeByte(T_OBJECT);
-      ByteArrayOutputStream b = new ByteArrayOutputStream();
-      try (ObjectOutputStream oos = new ObjectOutputStream(b)) {
-        oos.writeObject(v);
-      }
-      o.writeInt(b.size());
-      b.writeTo(o);
-    } else {
-      throw new IllegalArgumentException(
-          "a " + v.getClass().getName() + " in a Parcel cannot go to another app");
     }
   }
 
   static void mark(Parcel p, int at, RemoteFds.Ref ref) {
-    try {
-      Object buf = buffer(p);
-      Object items = data.get(buf);
-      if (at < 0 || at >= Array.getLength(items)) {
-        return;
-      }
-      Object it = Array.get(items, at);
-      if (it == null) {
-        return;
-      }
-      Object copy = newItem.newInstance(itemSize.getInt(it), itemValue.get(it));
-      for (int i = at; i < Array.getLength(items) && Array.get(items, i) == it; i++) {
-        Array.set(items, i, copy);
-      }
-      RemoteFds.mark(copy, ref);
-    } catch (ReflectiveOperationException | RuntimeException e) {
-    }
+    ShadowSimParcel.buffer(p).mark(at, ref);
   }
 
   static void decode(byte[] bytes, Parcel p) {
@@ -951,107 +804,40 @@ final class RemoteBinders {
   }
 
   private static DecodedPayload decodePayload(byte[] bytes) {
-    List<DecodedItem> items = new ArrayList<>();
+    List<PlacedBinder> binders = new ArrayList<>();
+    List<PlacedFile> files = new ArrayList<>();
     List<Integer> transitIds = new ArrayList<>();
     try {
       DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+      int size = in.readInt();
+      if (size < 0 || size > in.available() || size > MAX_FRAME) {
+        throw new IOException("a Parcel of " + size + " bytes in " + bytes.length);
+      }
+      byte[] raw = in.readNBytes(size);
       while (in.available() > 0) {
         byte kind = in.readByte();
-        int n = in.readInt();
-        if (n < 0 || n > MAX_FRAME) {
-          throw new IOException("invalid item size " + n);
+        int at = in.readInt();
+        switch (kind) {
+          case P_BINDER -> binders.add(new PlacedBinder(at, get(in.readInt(), in.readLong(), in.readInt())));
+          case P_FILE -> {
+            int id = RemoteFds.open(in.readUTF(), in.readUTF(), in.readLong());
+            transitIds.add(id);
+            files.add(new PlacedFile(at, id));
+          }
+          case P_FD -> {
+            int id = Rights.receive(in.readInt());
+            transitIds.add(id);
+            files.add(new PlacedFile(at, id));
+          }
+          default -> throw new IOException("unknown Parcel object " + kind);
         }
-        Object v = kind == T_GAP ? new byte[n] : read(in, transitIds);
-        items.add(new DecodedItem(n, v));
       }
-      return new DecodedPayload(items, transitIds, null);
+      return new DecodedPayload(raw, binders, files, transitIds, null);
     } catch (Throwable e) {
-      RemoteFds.discardTransit(transitIds);
-      return new DecodedPayload(List.of(), List.of(), e);
-    }
-  }
-
-  private static void fillParcel(List<DecodedItem> items, Parcel p)
-      throws ReflectiveOperationException {
-    Object buf = buffer(p);
-    for (DecodedItem item : items) {
-      writeItem.invoke(buf, newItem.newInstance(item.size(), item.value()));
-    }
-    p.setDataPosition(0);
-  }
-
-  private static Object read(DataInputStream in, List<Integer> transitIds) throws IOException {
-    byte t = in.readByte();
-    switch (t) {
-      case T_NULL:
-        return null;
-      case T_INT:
-        return in.readInt();
-      case T_LONG:
-        return in.readLong();
-      case T_FLOAT:
-        return in.readFloat();
-      case T_DOUBLE:
-        return in.readDouble();
-      case T_BOOL:
-        return in.readBoolean();
-      case T_BYTE:
-        return in.readByte();
-      case T_SHORT:
-        return in.readShort();
-      case T_CHAR:
-        return in.readChar();
-      case T_STRING:
-        {
-          int len = in.readInt();
-          if (len < 0 || len > MAX_FRAME) {
-            throw new IOException("invalid string length " + len);
-          }
-          byte[] b = new byte[len];
-          in.readFully(b);
-          return new String(b, StandardCharsets.UTF_8);
-        }
-      case T_BYTES:
-        {
-          int len = in.readInt();
-          if (len < 0 || len > MAX_FRAME) {
-            throw new IOException("invalid byte[] length " + len);
-          }
-          byte[] b = new byte[len];
-          in.readFully(b);
-          return b;
-        }
-      case T_FD:
-        {
-          int id = Rights.receive(in.readInt());
-          transitIds.add(id);
-          return id;
-        }
-      case T_FILE:
-        {
-          int id = RemoteFds.open(in.readUTF(), in.readUTF(), in.readLong());
-          transitIds.add(id);
-          return id;
-        }
-      case T_BINDER:
-        return get(in.readInt(), in.readLong(), in.readInt());
-      case T_OBJECT:
-        {
-          int len = in.readInt();
-          if (len < 0 || len > MAX_FRAME) {
-            throw new IOException("invalid serialized object length " + len);
-          }
-          byte[] b = new byte[len];
-          in.readFully(b);
-          try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(b))) {
-            ois.setObjectInputFilter(VALUES);
-            return ois.readObject();
-          } catch (ClassNotFoundException e) {
-            throw new IOException(e);
-          }
-        }
-      default:
-        throw new IOException("unknown Parcel value tag " + t);
+      for (int id : transitIds) {
+        RemoteFds.sent(id);
+      }
+      return new DecodedPayload(new byte[0], List.of(), List.of(), List.of(), e);
     }
   }
 }

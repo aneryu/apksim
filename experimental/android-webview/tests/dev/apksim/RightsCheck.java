@@ -31,14 +31,14 @@ public final class RightsCheck {
   private static final int AF_UNIX = 1;
   private static final int SOCK_STREAM = 1;
   private static final int SOCK_DGRAM = 2;
-  private static final int SOL_SOCKET = 0xffff;
-  private static final int SO_RCVBUF = 0x1002;
+  private static final int SOL_SOCKET = HostOs.MAC ? 0xffff : 1;
+  private static final int SO_RCVBUF = HostOs.MAC ? 0x1002 : 8;
   private static final int SCM_RIGHTS = 1;
   private static final int F_GETFD = 1;
   private static final int F_GETFL = 3;
   private static final int F_SETFL = 4;
   private static final int FD_CLOEXEC = 1;
-  private static final int O_NONBLOCK = 0x0004;
+  private static final int O_NONBLOCK = HostOs.MAC ? 0x0004 : 0x0800;
 
   private static final MethodHandle SOCKETPAIR;
   private static final MethodHandle PIPE;
@@ -275,25 +275,45 @@ public final class RightsCheck {
       iov.set(ValueLayout.ADDRESS, 0, dataSeg);
       iov.set(ValueLayout.JAVA_LONG, 8, payload.length);
 
-      // Darwin arm64 struct msghdr: 48 bytes
-      MemorySegment msg = arena.allocate(48, 8);
+      // Darwin arm64 struct msghdr: 48 bytes; Linux 64-bit struct msghdr: 56 bytes
+      MemorySegment msg = arena.allocate(HostOs.MAC ? 48 : 56, 8);
       msg.fill((byte) 0);
       msg.set(ValueLayout.ADDRESS, 16, iov);
-      msg.set(ValueLayout.JAVA_INT, 24, 1);
+      if (HostOs.MAC) {
+        msg.set(ValueLayout.JAVA_INT, 24, 1);
+      } else {
+        msg.set(ValueLayout.JAVA_LONG, 24, 1L);
+      }
 
       if (fds != null && fds.length > 0) {
-        // Darwin arm64 struct cmsghdr: { socklen_t cmsg_len (0); int level (4); int type (8); data (12) }
-        int cmsgLen = 12 + fds.length * 4;
-        MemorySegment ctrl = arena.allocate(cmsgLen, 8);
-        ctrl.fill((byte) 0);
-        ctrl.set(ValueLayout.JAVA_INT, 0, cmsgLen);
-        ctrl.set(ValueLayout.JAVA_INT, 4, SOL_SOCKET);
-        ctrl.set(ValueLayout.JAVA_INT, 8, SCM_RIGHTS);
-        for (int i = 0; i < fds.length; i++) {
-          ctrl.set(ValueLayout.JAVA_INT, 12L + (long) i * 4L, fds[i]);
+        if (HostOs.MAC) {
+          // Darwin arm64 struct cmsghdr: { socklen_t cmsg_len (0); int level (4); int type (8); data (12) }
+          int cmsgLen = 12 + fds.length * 4;
+          MemorySegment ctrl = arena.allocate(cmsgLen, 8);
+          ctrl.fill((byte) 0);
+          ctrl.set(ValueLayout.JAVA_INT, 0, cmsgLen);
+          ctrl.set(ValueLayout.JAVA_INT, 4, SOL_SOCKET);
+          ctrl.set(ValueLayout.JAVA_INT, 8, SCM_RIGHTS);
+          for (int i = 0; i < fds.length; i++) {
+            ctrl.set(ValueLayout.JAVA_INT, 12L + (long) i * 4L, fds[i]);
+          }
+          msg.set(ValueLayout.ADDRESS, 32, ctrl);
+          msg.set(ValueLayout.JAVA_INT, 40, cmsgLen);
+        } else {
+          // Linux 64-bit struct cmsghdr: { size_t cmsg_len (0); int level (8); int type (12); data (16) }
+          long cmsgLen = 16L + (long) fds.length * 4L;
+          long cmsgSpace = (cmsgLen + 7L) & ~7L;
+          MemorySegment ctrl = arena.allocate(cmsgSpace, 8);
+          ctrl.fill((byte) 0);
+          ctrl.set(ValueLayout.JAVA_LONG, 0, cmsgLen);
+          ctrl.set(ValueLayout.JAVA_INT, 8, SOL_SOCKET);
+          ctrl.set(ValueLayout.JAVA_INT, 12, SCM_RIGHTS);
+          for (int i = 0; i < fds.length; i++) {
+            ctrl.set(ValueLayout.JAVA_INT, 16L + (long) i * 4L, fds[i]);
+          }
+          msg.set(ValueLayout.ADDRESS, 32, ctrl);
+          msg.set(ValueLayout.JAVA_LONG, 40, cmsgSpace);
         }
-        msg.set(ValueLayout.ADDRESS, 32, ctrl);
-        msg.set(ValueLayout.JAVA_INT, 40, cmsgLen);
       }
 
       long sent = (long) SENDMSG.invokeExact(sock, msg, 0);
@@ -628,35 +648,37 @@ public final class RightsCheck {
       }
 
       // 6a. Default 4 KB AF_UNIX SOCK_DGRAM receive buffer overflow fails cleanly (-ENOBUFS)
-      // without hanging or leaking FDs once queued messages are drained.
-      List<int[]> queuedBeforeOverflow = new ArrayList<>();
-      boolean sawOverflow = false;
-      for (int i = 0; i < 64; i++) {
-        int[] ends = osPipe();
-        long s0 = System.nanoTime();
-        try {
-          int t = Rights.send(100, ends[1]);
-          closeFd(ends[1]);
-          queuedBeforeOverflow.add(new int[] {t, ends[0]});
-        } catch (IOException overflow) {
-          closeFd(ends[1]);
-          assertPipeAtEof(ends[0]);
-          closeFd(ends[0]);
-          if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - s0) > 500) {
-            throw new AssertionError("ENOBUFS overflow blocked unexpectedly");
+      // on macOS without hanging or leaking FDs once queued messages are drained.
+      if (HostOs.MAC) {
+        List<int[]> queuedBeforeOverflow = new ArrayList<>();
+        boolean sawOverflow = false;
+        for (int i = 0; i < 64; i++) {
+          int[] ends = osPipe();
+          long s0 = System.nanoTime();
+          try {
+            int t = Rights.send(100, ends[1]);
+            closeFd(ends[1]);
+            queuedBeforeOverflow.add(new int[] {t, ends[0]});
+          } catch (IOException overflow) {
+            closeFd(ends[1]);
+            assertPipeAtEof(ends[0]);
+            closeFd(ends[0]);
+            if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - s0) > 500) {
+              throw new AssertionError("ENOBUFS overflow blocked unexpectedly");
+            }
+            sawOverflow = true;
+            break;
           }
-          sawOverflow = true;
-          break;
         }
-      }
-      if (!sawOverflow) {
-        throw new AssertionError("expected default 4 KB AF_UNIX SOCK_DGRAM buffer to hit ENOBUFS");
-      }
-      for (int[] entry : queuedBeforeOverflow) {
-        int transitId = Rights.receive(entry[0]);
-        takeTransitFile(transitId).close();
-        assertPipeAtEof(entry[1]);
-        closeFd(entry[1]);
+        if (!sawOverflow) {
+          throw new AssertionError("expected default 4 KB AF_UNIX SOCK_DGRAM buffer to hit ENOBUFS");
+        }
+        for (int[] entry : queuedBeforeOverflow) {
+          int transitId = Rights.receive(entry[0]);
+          takeTransitFile(transitId).close();
+          assertPipeAtEof(entry[1]);
+          closeFd(entry[1]);
+        }
       }
 
       // 6b. Concurrent Rights.send on one channel + ordered Rights.receive (with 64 KB SO_RCVBUF)

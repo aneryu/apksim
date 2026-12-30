@@ -3,6 +3,8 @@ package dev.apksim;
 import android.app.Application;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.webkit.WebView;
 import android.webkit.WebViewDelegate;
 import android.webkit.WebViewFactory;
@@ -14,13 +16,55 @@ import java.util.Objects;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
+import org.robolectric.annotation.RealObject;
 import org.robolectric.shadows.ShadowViewGroup;
+import org.robolectric.util.reflector.Direct;
+import org.robolectric.util.reflector.ForType;
+import org.robolectric.util.reflector.Reflector;
 
 /** Parent process of the offline Android WebView experiment. The normal runtime never registers this shadow. */
 @Implements(WebView.class)
 public class ProviderWebView extends ShadowViewGroup {
   private static WebViewFactoryProvider factory;
   private static IllegalStateException failure;
+
+  @RealObject private WebView realWebView;
+  private Bitmap swBitmap;
+
+  @ForType(WebView.class)
+  interface WebViewReflector {
+    @Direct
+    void onDraw(Canvas canvas);
+  }
+
+  // RecordingCanvas.isHardwareAccelerated() is true under HwRenderer, which routes Chromium into
+  // drawWebViewFunctor() (a no-op stub). Redirect hardware-accelerated onDraw() calls onto a
+  // software Canvas so Chromium uses AwDrawSWFunctionTable + AndroidBitmap_lockPixels.
+  @Implementation
+  protected void onDraw(Canvas canvas) {
+    if (canvas == null || !canvas.isHardwareAccelerated()) {
+      Reflector.reflector(WebViewReflector.class, realWebView).onDraw(canvas);
+      return;
+    }
+    int w = realWebView.getWidth();
+    int h = realWebView.getHeight();
+    if (w <= 0 || h <= 0) {
+      Reflector.reflector(WebViewReflector.class, realWebView).onDraw(canvas);
+      return;
+    }
+    if (swBitmap == null || swBitmap.isRecycled() || swBitmap.getWidth() != w || swBitmap.getHeight() != h) {
+      if (swBitmap != null && !swBitmap.isRecycled()) swBitmap.recycle();
+      swBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+    } else {
+      swBitmap.eraseColor(0);
+    }
+    int sx = realWebView.getScrollX();
+    int sy = realWebView.getScrollY();
+    Canvas sw = new Canvas(swBitmap);
+    sw.translate(-sx, -sy);
+    Reflector.reflector(WebViewReflector.class, realWebView).onDraw(sw);
+    canvas.drawBitmap(swBitmap, sx, sy, null);
+  }
 
   // Answer version queries before startup without initializing Chromium or starting a renderer.
   @Implementation

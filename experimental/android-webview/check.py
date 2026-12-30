@@ -17,7 +17,12 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "work/experimental/android-webview"
-COMMAND_LINE = "_ --js-flags=--jitless --disable-accelerated-2d-canvas\n"
+LIB_EXT = ".dylib" if sys.platform == "darwin" else ".so"
+COMMAND_LINE = (
+    "_ --js-flags=--jitless --disable-accelerated-2d-canvas\n"
+    if sys.platform == "darwin"
+    else "_ --js-flags=--jitless --disable-accelerated-2d-canvas --no-sandbox --disable-seccomp-filter-sandbox\n"
+)
 
 
 def digest(stream):
@@ -38,9 +43,9 @@ def prepare_provider(source, expected, run):
     for path in (
         ROOT / "apksim",
         ROOT / "work/apksim.jar",
-        ROOT / "work/runtime/libelfloader.dylib",
+        ROOT / f"work/runtime/libelfloader{LIB_EXT}",
         OUT / "android-all-flat.jar",
-        OUT / "librights.dylib",
+        OUT / f"librights{LIB_EXT}",
         OUT / "libwebviewchromium_plat_support.so",
         OUT / "classes/dev/apksim/Bridge.class",
         OUT / "classes/dev/apksim/ProviderCookies.class",
@@ -212,7 +217,7 @@ def run_check(source, expected, run):
             helper=OUT / "classes.dex",
             dir=run,
             slot=role,
-            rights=(OUT / "librights.dylib").resolve(),
+            rights=(OUT / f"librights{LIB_EXT}").resolve(),
             command=cmd_file,
         )
         if child:

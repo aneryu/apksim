@@ -100,7 +100,7 @@ public final class RemoteBindersCheck {
     ShadowMap map =
         new ShadowMap.Builder()
             .addShadowClasses(
-                ShadowParcel.class,
+                ShadowSimParcel.class,
                 ShadowBinder.class,
                 ShadowProcess.class,
                 ShadowLinux.class,
