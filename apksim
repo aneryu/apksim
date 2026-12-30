@@ -1475,6 +1475,7 @@ elif [[ "$OS" == Linux && ( "${APKSIM_STANDBY:-}" == 1 || "${APKSIM_STANDBY:-}" 
 WARM_OK="" COLD_OPT=""
 # Passwords typed while recording are kept, sealed to this key (apksim rec secrets on; Secrets.java).
 [[ -f "${HOME:-}/.apksim-secrets/public.key" ]] && EXTRA+=("-Dapksim.rec.seal=$HOME/.apksim-secrets/public.key")
+if [[ -n "${APKSIM_ELF_FALLBACK_FILE:-}" ]]; then STANDBY_ON=""; fi
 if [[ -n "$STANDBY_ON" && -x "$CLIENT" && -z "${APKSIM_NOCACHE:-}" && -z "${APKSIM_SANDBOX_TEST:-}" && -z "$STANDBY_SOCK" ]]; then
   WARM_OK=1
   # A standby's JVM has the device-path library in front of libc from its start: a launch without it goes cold.

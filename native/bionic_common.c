@@ -15,6 +15,7 @@
 #else
 #include <sys/syscall.h>
 #endif
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -254,6 +255,47 @@ static char all_libraries, system_library;
 #define A_RTLD_NOLOAD 4
 #define A_RTLD_NEXT ((void *)-1L)  // LP64 bionic: RTLD_DEFAULT is 0 and RTLD_NEXT -1, whatever the host's are
 
+// Some APKs ship a marker smaller than an ELF64 header and unpack the library themselves.
+// APKSIM_ELF_FALLBACK_FILE accepts one or more colon-separated absolute replacement paths.
+static int find_elf_fallback(const char *base, char *out, size_t outsz) {
+  const char *env = getenv("APKSIM_ELF_FALLBACK_FILE");
+  if (!env || !*env) return 0;
+  for (const char *p = env; *p; ) {
+    const char *end = strchr(p, ':');
+    size_t len = end ? (size_t)(end - p) : strlen(p);
+    if (len > 1 && *p == '/' && len < outsz) {
+      const char *slash = NULL;
+      for (size_t i = len; i > 0; i--) {
+        if (p[i - 1] == '/') { slash = p + i - 1; break; }
+      }
+      if (slash && (size_t)(p + len - (slash + 1)) == strlen(base) && !memcmp(slash + 1, base, strlen(base))) {
+        memcpy(out, p, len);
+        out[len] = '\0';
+        return 1;
+      }
+    }
+    p = end ? end + 1 : p + len;
+  }
+  return 0;
+}
+
+static int is_ready_elf_file(const char *file) {
+  int fd = open(file, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  struct stat st;
+  unsigned char magic[4];
+  int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 64
+      && read(fd, magic, sizeof magic) == 4
+      && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
+  close(fd);
+  return ok;
+}
+
+static int is_stub_marker_file(const char *path) {
+  struct stat st;
+  return !stat(path, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < 64;
+}
+
 static void *s_dlopen(const char *name, int flags) {
   if (!name) return &all_libraries;
   const char *base = strrchr(name, '/');
@@ -264,6 +306,9 @@ static void *s_dlopen(const char *name, int flags) {
   const char *sysdir = elf_syslib_dir();
   size_t syslen = sysdir ? strlen(sysdir) : 0;
   int in_syslib = syslen > 0 && !strncmp(name, sysdir, syslen) && name[syslen] == '/' && !strchr(name + syslen + 1, '/');
+  char path[1200], err[2000] = "";
+  snprintf(path, sizeof path, "%s/%s", elf_search_dir(), base);
+  int is_packaged_path = base != name && !strcmp(name, path);
   if (caller && caller->space && elf_system_lib(base) != ELF_SYSTEM) {
     if (base == name) {
       if ((m = elf_loaded_in(caller->space, base))) return m;
@@ -273,7 +318,7 @@ static void *s_dlopen(const char *name, int flags) {
     char own[1200], why[400] = "";
     if (base != name) strlcpy(own, name, sizeof own);
     else snprintf(own, sizeof own, "%s/%s", caller->dir, base);
-    if (!in_syslib && !access(own, F_OK)) {
+    if (!in_syslib && !is_packaged_path && !access(own, F_OK)) {
       if (flags & A_RTLD_NOLOAD) return DL_FAIL("dlopen failed: library \"%s\" wasn't loaded and RTLD_NOLOAD prevented it", name);
       if ((m = elf_load_for(caller->space, own, why, sizeof why))) return m;
       return DL_FAIL("dlopen failed: %s", why);
@@ -281,23 +326,25 @@ static void *s_dlopen(const char *name, int flags) {
   }
   if (base == name) {
     if ((m = elf_loaded(base))) return m;
-  } else if (!in_syslib) {
+  } else if (!in_syslib && !is_packaged_path) {
     if ((m = elf_loaded_file(0, name))) return m;
     if (access(name, F_OK) == 0) {
       if (flags & A_RTLD_NOLOAD) return DL_FAIL("dlopen failed: library \"%s\" wasn't loaded and RTLD_NOLOAD prevented it", name);
-      char err[400] = "";
-      if ((m = elf_load(name, err, sizeof err))) return m;
-      return DL_FAIL("dlopen failed: %s", err);
+      char load_err[400] = "";
+      if ((m = elf_load(name, load_err, sizeof load_err))) return m;
+      return DL_FAIL("dlopen failed: %s", load_err);
     }
   }
   // A system library, by name or from where a device keeps them. One apksim has nothing of is not there: an app that
   // asks for libvulkan.so or libaaudio.so this way takes another path when it gets NULL (Oboe: OpenSL ES), where a
   // handle without one working function left it calling NULL.
   int system = elf_system_lib(base);
-  char path[1200], err[2000] = "";
-  snprintf(path, sizeof path, "%s/%s", elf_search_dir(), base);
   int packaged = !access(path, F_OK);  // in the APK, whose own copy goes ahead of a system library, as on a device
   if (base != name && !in_syslib && packaged && (m = elf_loaded_file(0, path))) return m;
+  char fallback[1200];
+  int has_fallback = packaged && !system && (!caller || !caller->space) && (base == name || is_packaged_path)
+      && find_elf_fallback(base, fallback, sizeof fallback) && is_stub_marker_file(path);
+  if (has_fallback && (m = elf_loaded_file(0, fallback))) return m;
   if (system && !packaged && (base == name || in_syslib || !strncmp(name, "/system/", 8) || !strncmp(name, "/apex/", 6))) {
     if (system == ELF_SYSTEM || in_syslib) return &system_library;
     static _Atomic int said;
@@ -305,6 +352,11 @@ static void *s_dlopen(const char *name, int flags) {
     return DL_FAIL("dlopen failed: library \"%s\" not found", name);
   }
   if (flags & A_RTLD_NOLOAD) return DL_FAIL("dlopen failed: library \"%s\" wasn't loaded and RTLD_NOLOAD prevented it", name);
+  if (has_fallback) {
+    // The app may still be unpacking on a worker. Wait until the unpacked ELF is visible and complete.
+    for (int i = 0; i < 500 && !is_ready_elf_file(fallback); i++) usleep(10000);
+    if ((m = elf_load(fallback, err, sizeof err))) return m;
+  }
   if (!packaged) return DL_FAIL("dlopen failed: library \"%s\" not found", name);
   if ((m = elf_load(path, err, sizeof err))) return m;
   return DL_FAIL("dlopen failed: %s", err);
