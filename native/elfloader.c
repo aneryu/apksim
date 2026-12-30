@@ -378,6 +378,10 @@ static void *import_from(Module *m, const char *name, int call) {
  * another library's by that name. For any other a device refuses to load the library; here it gets what one of the
  * app's other libraries has by that name (no variable for a call), and else a stub.
  */
+#ifdef __APPLE__
+#include "apple_v8_jitless.h"
+#endif
+
 static void *resolve(Module *self, const Sym *sym) {
   const char *name = self->strtab + sym->name;
   if (sym->shndx != 0) return (void *)symbol_address(self, sym);
@@ -386,7 +390,11 @@ static void *resolve(Module *self, const Sym *sym) {
   int is_call = (sym->info & 15) == 2 /* STT_FUNC */ || (index < self->called_count && self->called[index]);
   void *p = NULL;
   for (int i = 0; i < self->scope_count && !p; i++) p = import_from(self->scope[i], name, is_call);
+#ifdef __APPLE__
+  if (p) return apple_v8_wrap(self, name, p);
+#else
   if (p) return p;
+#endif
   p = bionic_lookup(name);
   if (p) return p;
   if (native_webview_provider &&
@@ -395,7 +403,11 @@ static void *resolve(Module *self, const Sym *sym) {
   }
   int weak = (sym->info >> 4) == 2;
   for (Module *m = weak ? NULL : modules; m && !p; m = m->next) if (!m->space) p = import_from(m, name, is_call);
+#ifdef __APPLE__
+  if (p) return apple_v8_wrap(self, name, p);
+#else
   if (p) return p;
+#endif
   // The GLES library's: called through the stub, which loads it at the first call.
   if (nativegl_binds(name)) return weak ? gles_symbol(name) : missing_stub(name);
   if (weak) return NULL;
@@ -1784,6 +1796,9 @@ protection_failed:
       if (fn[i] && (uintptr_t)fn[i] != (uintptr_t)-1) fn[i](0, NULL, NULL);
     }
   }
+#ifdef __APPLE__
+  apple_v8_on_load(m);
+#endif
   loading = outer;
   result = m;
 done:
