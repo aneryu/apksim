@@ -3383,6 +3383,60 @@ final class MethodTranslator implements Opcodes {
   private static final Set<String> ART_LIST_CLASSES = Set.of(
       "java/util/ArrayList", "java/util/Vector", "java/util/Stack");
 
+  private static final Set<String> ART_DIRECT_BB_OPS = Set.of(
+      "get()B", "get(I)B", "get([B)Ljava/nio/ByteBuffer;", "get([BII)Ljava/nio/ByteBuffer;",
+      "get(I[B)Ljava/nio/ByteBuffer;", "get(I[BII)Ljava/nio/ByteBuffer;",
+      "getShort()S", "getShort(I)S", "getChar()C", "getChar(I)C",
+      "getInt()I", "getInt(I)I", "getLong()J", "getLong(I)J",
+      "getFloat()F", "getFloat(I)F", "getDouble()D", "getDouble(I)D",
+      "put(B)Ljava/nio/ByteBuffer;", "put(IB)Ljava/nio/ByteBuffer;",
+      "put([B)Ljava/nio/ByteBuffer;", "put([BII)Ljava/nio/ByteBuffer;",
+      "put(I[B)Ljava/nio/ByteBuffer;", "put(I[BII)Ljava/nio/ByteBuffer;",
+      "put(Ljava/nio/ByteBuffer;)Ljava/nio/ByteBuffer;",
+      "put(ILjava/nio/ByteBuffer;II)Ljava/nio/ByteBuffer;",
+      "putShort(S)Ljava/nio/ByteBuffer;", "putShort(IS)Ljava/nio/ByteBuffer;",
+      "putChar(C)Ljava/nio/ByteBuffer;", "putChar(IC)Ljava/nio/ByteBuffer;",
+      "putInt(I)Ljava/nio/ByteBuffer;", "putInt(II)Ljava/nio/ByteBuffer;",
+      "putLong(J)Ljava/nio/ByteBuffer;", "putLong(IJ)Ljava/nio/ByteBuffer;",
+      "putFloat(F)Ljava/nio/ByteBuffer;", "putFloat(IF)Ljava/nio/ByteBuffer;",
+      "putDouble(D)Ljava/nio/ByteBuffer;", "putDouble(ID)Ljava/nio/ByteBuffer;",
+      "compact()Ljava/nio/ByteBuffer;",
+      "slice()Ljava/nio/ByteBuffer;", "slice(II)Ljava/nio/ByteBuffer;",
+      "duplicate()Ljava/nio/ByteBuffer;", "asReadOnlyBuffer()Ljava/nio/ByteBuffer;",
+      "asCharBuffer()Ljava/nio/CharBuffer;", "asShortBuffer()Ljava/nio/ShortBuffer;",
+      "asIntBuffer()Ljava/nio/IntBuffer;", "asLongBuffer()Ljava/nio/LongBuffer;",
+      "asFloatBuffer()Ljava/nio/FloatBuffer;", "asDoubleBuffer()Ljava/nio/DoubleBuffer;");
+
+  /** Rewrites ByteBuffer/Buffer calls to ArtDirectBuffers without referencing the runtime helper class during translation. */
+  private boolean artDirectBuffer(int opcode, String ownerName, DexFile.MethodRef m, boolean itf) {
+    if (opcode != INVOKEVIRTUAL || itf) return false;
+    if (!"java/nio/ByteBuffer".equals(ownerName) && !"java/nio/MappedByteBuffer".equals(ownerName)
+        && !"java/nio/Buffer".equals(ownerName)) return false;
+    String mn = m.name(), md = m.descriptor();
+    boolean isBB = !"java/nio/Buffer".equals(ownerName);
+    if ("hasArray".equals(mn) && "()Z".equals(md)) {
+      mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/ArtDirectBuffers", "hasArray", "(Ljava/nio/Buffer;)Z", false);
+      return true;
+    }
+    if ("arrayOffset".equals(mn) && "()I".equals(md)) {
+      mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/ArtDirectBuffers", "arrayOffset", "(Ljava/nio/Buffer;)I", false);
+      return true;
+    }
+    if ("array".equals(mn) && "()[B".equals(md) && isBB) {
+      mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/ArtDirectBuffers", "array", "(Ljava/nio/ByteBuffer;)[B", false);
+      return true;
+    }
+    if ("array".equals(mn) && "()Ljava/lang/Object;".equals(md)) {
+      mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/ArtDirectBuffers", "bufferArray", "(Ljava/nio/Buffer;)Ljava/lang/Object;", false);
+      return true;
+    }
+    if (isBB && ART_DIRECT_BB_OPS.contains(mn + md)) {
+      mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/ArtDirectBuffers", mn, "(Ljava/nio/ByteBuffer;" + md.substring(1), false);
+      return true;
+    }
+    return false;
+  }
+
   /**
    * ArrayList and Vector iterators ("Android-changed" in libcore ojluni): hasNext() tests {@code cursor < limit}
    * captured at creation rather than OpenJDK's {@code cursor != size}. Known Iterable/List supertypes dispatch directly
@@ -3714,6 +3768,7 @@ final class MethodTranslator implements Opcodes {
     }
     if (corePoolSize(opcode, ownerName, m, itf)) return;
     if (artListIterator(opcode, ownerName, m, itf)) return;
+    if (artDirectBuffer(opcode, ownerName, m, itf)) return;
     if (opcode == INVOKEVIRTUAL && "javax/crypto/Cipher".equals(ownerName) && "init".equals(m.name())
         && ("(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V".equals(m.descriptor())
             || "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;Ljava/security/SecureRandom;)V".equals(m.descriptor()))) {
