@@ -4,7 +4,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -208,5 +210,90 @@ JNIEXPORT jint JNICALL Java_dev_apksim_Rights_pass(
       return err;
     }
     return (jint) received_fd;
+  }
+}
+
+static int prepare_unix_dgram(const char *path, struct sockaddr_un *addr) {
+  if (!path || !path[0]) {
+    return -EINVAL;
+  }
+  size_t len = strlen(path);
+  if (len >= sizeof(addr->sun_path)) {
+    return -ENAMETOOLONG;
+  }
+  memset(addr, 0, sizeof(*addr));
+  addr->sun_family = AF_UNIX;
+  memcpy(addr->sun_path, path, len + 1);
+  int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    return neg_errno(EIO);
+  }
+  int flags = fcntl(fd, F_GETFD);
+  if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != 0) {
+    jint err = neg_errno(EIO);
+    close(fd);
+    return err;
+  }
+  int buf = 65536;
+  (void) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, (socklen_t) sizeof(buf));
+  (void) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, (socklen_t) sizeof(buf));
+  return fd;
+}
+
+JNIEXPORT jint JNICALL Java_dev_apksim_Rights_bindUnixDgram(
+    JNIEnv *env, jclass cls, jstring jpath) {
+  (void) cls;
+  if (!jpath) {
+    return -EINVAL;
+  }
+  const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
+  if (!path) {
+    return -ENOMEM;
+  }
+  struct sockaddr_un addr;
+  int fd = prepare_unix_dgram(path, &addr);
+  if (fd >= 0) {
+    (void) unlink(path);
+    if (bind(fd, (struct sockaddr *) &addr, (socklen_t) sizeof(addr)) != 0) {
+      jint err = neg_errno(EIO);
+      close(fd);
+      fd = err;
+    } else {
+      (void) chmod(path, 0600);
+    }
+  }
+  (*env)->ReleaseStringUTFChars(env, jpath, path);
+  return (jint) fd;
+}
+
+JNIEXPORT jint JNICALL Java_dev_apksim_Rights_connectUnixDgram(
+    JNIEnv *env, jclass cls, jstring jpath) {
+  (void) cls;
+  if (!jpath) {
+    return -EINVAL;
+  }
+  const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
+  if (!path) {
+    return -ENOMEM;
+  }
+  struct sockaddr_un addr;
+  int fd = prepare_unix_dgram(path, &addr);
+  if (fd >= 0) {
+    if (connect(fd, (struct sockaddr *) &addr, (socklen_t) sizeof(addr)) != 0) {
+      jint err = neg_errno(EIO);
+      close(fd);
+      fd = err;
+    }
+  }
+  (*env)->ReleaseStringUTFChars(env, jpath, path);
+  return (jint) fd;
+}
+
+JNIEXPORT void JNICALL Java_dev_apksim_Rights_closeFd(
+    JNIEnv *env, jclass cls, jint fd) {
+  (void) env;
+  (void) cls;
+  if (fd >= 0) {
+    close((int) fd);
   }
 }

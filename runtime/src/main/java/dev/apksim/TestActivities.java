@@ -1370,6 +1370,7 @@ public final class TestActivities {
     }
 
     private static volatile java.lang.invoke.MethodHandle experimentalIsolatedBind;
+    private static volatile java.lang.invoke.MethodHandle experimentalIsolatedUnbind;
 
     private static boolean delegateExperimentalIsolatedBind(Intent i, int flags, String instance,
         java.util.concurrent.Executor executor, android.content.ServiceConnection conn) {
@@ -1387,6 +1388,20 @@ public final class TestActivities {
         if (t instanceof RuntimeException re) throw re;
         if (t instanceof Error err) throw err;
         throw new IllegalStateException("experimental bindIsolatedService failed", t);
+      }
+    }
+
+    static void delegateExperimentalIsolatedUnbind(android.content.ServiceConnection conn) {
+      try {
+        java.lang.invoke.MethodHandle mh = experimentalIsolatedUnbind;
+        if (mh == null) {
+          Class<?> bridge = Class.forName("dev.apksim.Bridge", true, ShadowSimContextImpl.class.getClassLoader());
+          mh = java.lang.invoke.MethodHandles.publicLookup().findStatic(bridge, "unbindIsolatedService",
+              java.lang.invoke.MethodType.methodType(void.class, android.content.ServiceConnection.class));
+          experimentalIsolatedUnbind = mh;
+        }
+        mh.invokeExact(conn);
+      } catch (Throwable ignored) {
       }
     }
 
@@ -2219,7 +2234,10 @@ public final class TestActivities {
       synchronized (ShadowSimContextImpl.experimentalConnections) {
         wasExperimental = ShadowSimContextImpl.experimentalConnections.remove(connection);
       }
-      if (wasExperimental) return;
+      if (wasExperimental) {
+        ShadowSimContextImpl.delegateExperimentalIsolatedUnbind(connection);
+        return;
+      }
       if (DesktopIpc.active) DesktopServices.unbindService(connection);
       // (Both: one connection may be bound to a service here and to another app's.)
       boolean remote = RemoteServices.unbind(connection) | (AppProcesses.on && AppProcesses.unbind(connection));

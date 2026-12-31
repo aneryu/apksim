@@ -16,6 +16,7 @@ final class Rights {
   private static final Object RECEIVE_LOCK = new Object();
   private static final Object[] SEND_LOCKS = new Object[16];
   private static volatile String loadedPath;
+  private static volatile int dynamicPipe = -1;
 
   static {
     for (int i = 0; i < SEND_LOCKS.length; i++) {
@@ -26,6 +27,16 @@ final class Rights {
   private Rights() {}
 
   static native int pass(int socket, int fd, int tag);
+
+  static native int bindUnixDgram(String path);
+
+  static native int connectUnixDgram(String path);
+
+  static native void closeFd(int fd);
+
+  static void setPipeFd(int fd) {
+    dynamicPipe = fd;
+  }
 
   static boolean hasChannel(int port) {
     return port >= 0 && channels.containsKey(port);
@@ -91,9 +102,13 @@ final class Rights {
 
   static int receive(int tag) throws IOException {
     ensureLoaded();
-    Integer pipe = Integer.getInteger("apksim.experimental.androidWebView.pipe");
-    if (pipe == null || pipe < 0) {
-      throw new IOException("missing or invalid apksim.experimental.androidWebView.pipe");
+    int pipe = dynamicPipe;
+    if (pipe < 0) {
+      Integer propPipe = Integer.getInteger("apksim.experimental.androidWebView.pipe");
+      if (propPipe == null || propPipe < 0) {
+        throw new IOException("missing or invalid apksim.experimental.androidWebView.pipe");
+      }
+      pipe = propPipe;
     }
     int fd;
     synchronized (RECEIVE_LOCK) {
