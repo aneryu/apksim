@@ -4,10 +4,13 @@
 #include <jni.h>
 #include <jvmti.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "../elfloader.h"
 #include "../jniclasses.h"
@@ -20,6 +23,61 @@ static JavaVM *vm;
 static jvmtiEnv *jvmti;
 static char search[1024];
 const char *elf_search_dir(void) { return search; }
+
+// Alternate signal stack for threads that run ELF code (Linux counterpart of ../jnibridge.c, issue 876).
+// Without SA_ONSTACK + sigaltstack, a stack overflow in native ELF code hits HotSpot's guard pages with no
+// room for the kernel to push a signal frame, ending the JVM directly with SIGSEGV (11) and no hs_err report.
+#define ALT_SIZE (256 * 1024)
+static __thread int jt_alt_ready;
+static pthread_key_t alt_key;
+static pthread_once_t alt_once = PTHREAD_ONCE_INIT;
+static int alt_key_ok;
+static size_t alt_guard;
+
+static void alt_free(void *p) {
+  stack_t off = {.ss_flags = SS_DISABLE};
+  sigaltstack(&off, NULL);
+  munmap(p, alt_guard + ALT_SIZE);
+}
+
+static void alt_init(void) {
+  long ps = sysconf(_SC_PAGESIZE);
+  alt_guard = ps > 0 ? (size_t)ps : 4096;
+  alt_key_ok = pthread_key_create(&alt_key, alt_free) == 0;
+  if (!alt_key_ok) return;
+  int sigs[] = {SIGSEGV, SIGBUS};
+  for (int i = 0; i < 2; i++) {
+    struct sigaction sa;
+    if (sigaction(sigs[i], NULL, &sa) || !(sa.sa_flags & SA_SIGINFO) || (sa.sa_flags & SA_ONSTACK)) continue;
+    sa.sa_flags |= SA_ONSTACK;
+    sigaction(sigs[i], &sa, NULL);
+  }
+}
+
+void jt_alt_install(void) {
+  if (jt_alt_ready) return;
+  jt_alt_ready = 1;
+  pthread_once(&alt_once, alt_init);
+  if (!alt_key_ok) return;
+  stack_t cur;
+  if (sigaltstack(NULL, &cur) || !(cur.ss_flags & SS_DISABLE)) return;
+  char *p = mmap(NULL, alt_guard + ALT_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return;
+  mprotect(p, alt_guard, PROT_NONE);
+  stack_t ss = {.ss_sp = p + alt_guard, .ss_size = ALT_SIZE, .ss_flags = 0};
+  if (sigaltstack(&ss, NULL) || pthread_setspecific(alt_key, p)) {
+    stack_t off = {.ss_flags = SS_DISABLE};
+    sigaltstack(&off, NULL);
+    munmap(p, alt_guard + ALT_SIZE);
+  }
+}
+
+static void JNICALL on_jvmti_thread_start(jvmtiEnv *jenv, JNIEnv *env, jthread thread) {
+  (void)jenv;
+  (void)env;
+  (void)thread;
+  jt_alt_install();
+}
 
 // Methods currently registered to ELF code, recorded by weak class reference plus name and
 // descriptor so RegisterNatives stays O(1) per entry and works on fresh, unprepared classes
@@ -235,6 +293,7 @@ static jobject(JNICALL *call_nonvirtual_object_method_v)(JNIEnv *, jobject, jcla
 static jobject(JNICALL *call_nonvirtual_object_method_a)(JNIEnv *, jobject, jclass, jmethodID, const jvalue *);
 
 static jobject JNICALL s_call_object_method_a(JNIEnv *env, jobject o, jmethodID m, const jvalue *args) {
+  if (__builtin_expect(!jt_alt_ready, 0)) jt_alt_install();
   jobject found;
   if (jni_names_loads(m) && jni_names_load(env, o, m, 0, args, &found)) return found;
   return call_object_method_a(env, o, m, args);
@@ -257,6 +316,7 @@ static int load_v(JNIEnv *env, jobject o, jmethodID m, int nonvirtual, va_list a
 }
 
 static jobject JNICALL s_call_object_method_v(JNIEnv *env, jobject o, jmethodID m, va_list args) {
+  if (__builtin_expect(!jt_alt_ready, 0)) jt_alt_install();
   jobject found;
   if (jni_names_loads(m) && load_v(env, o, m, 0, args, &found)) return found;
   return call_object_method_v(env, o, m, args);
@@ -287,6 +347,7 @@ static jobject JNICALL s_call_nonvirtual_object_method(JNIEnv *env, jobject o, j
 static void (JNICALL *call_static_void_v)(JNIEnv *, jclass, jmethodID, va_list);
 
 static void static_void(JNIEnv *env, jclass cls, jmethodID method, va_list args, const void *caller) {
+  if (__builtin_expect(!jt_alt_ready, 0)) jt_alt_install();
   if ((method == jni_load.system_load || method == jni_load.system_library) && jni_guest_call(env, caller)) {
     jni_redirect_load(&cls, &method);
   }
@@ -372,6 +433,7 @@ static jint (JNICALL *orig_register_natives)(JNIEnv *, jclass, const JNINativeMe
 static jint (JNICALL *orig_unregister_natives)(JNIEnv *, jclass);
 
 static jint JNICALL s_register_natives(JNIEnv *env, jclass cls, const JNINativeMethod *methods, jint n) {
+  if (__builtin_expect(!jt_alt_ready, 0)) jt_alt_install();
   jint r = critical_register(env, cls, methods, n, orig_register_natives);
   if (r != JNI_OK || n <= 0 || !methods) return r;
   for (jint i = 0; i < n; i++) {
@@ -427,6 +489,12 @@ static void install_class_lookup(JNIEnv *env, jclass cls) {
     table->CallNonvirtualObjectMethod = s_call_nonvirtual_object_method;
     (*jvmti)->SetJNIFunctionTable(jvmti, table);
     (*jvmti)->Deallocate(jvmti, (unsigned char *)table);
+    jvmtiEventCallbacks cb;
+    memset(&cb, 0, sizeof cb);
+    cb.ThreadStart = on_jvmti_thread_start;
+    if ((*jvmti)->SetEventCallbacks(jvmti, &cb, (jint)sizeof cb) == JVMTI_ERROR_NONE) {
+      (*jvmti)->SetEventNotificationMode(jvmti, JVMTI_ENABLE, JVMTI_EVENT_THREAD_START, NULL);
+    }
   } else {
     (*jvmti)->DisposeEnvironment(jvmti);
     jvmti = NULL;
@@ -434,6 +502,7 @@ static void install_class_lookup(JNIEnv *env, jclass cls) {
 }
 
 JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass c, jstring jpath, jstring jdir, jlong space) {
+  jt_alt_install();
   if (!vm) {
     (*env)->GetJavaVM(env, &vm);
 #ifndef APKSIM_STANDALONE_ART
@@ -468,6 +537,7 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass
 // own list of libraries System.load'ed and runs JNI_OnLoad for one not on it (fbjni registers its natives there). It
 // asks bionic's dlsym for it, which finds that of a library it needs when it has none (issue 1135).
 JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeOnLoad(JNIEnv *env, jclass c, jlong handle, jobject loader) {
+  jt_alt_install();
   run_onload(env, vm, (Module *)handle, loader);
 }
 

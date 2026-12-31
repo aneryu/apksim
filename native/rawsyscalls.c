@@ -226,7 +226,9 @@ __asm__(".text\n.globl raw_call_on\n.hidden raw_call_on\n.type raw_call_on, %fun
 // block's stack itself, maybe down to that part, and goes on below its own frames.
 enum { PROC_STACK = 48 * 1024 };
 static long proc_call(uint64_t *x, long (*fn)(uint64_t *)) {
-  uint64_t all = ~0ull, before, low = raw_thread_pointer() - TP_OFFSET + sizeof(Block) - STACK;
+  // Keep synchronous fault signals unmasked so HotSpot's signal handler still produces hs_err on faults.
+  uint64_t all = ~((1ull << (SIGSEGV - 1)) | (1ull << (SIGBUS - 1)) | (1ull << (SIGFPE - 1)) | (1ull << (SIGILL - 1)));
+  uint64_t before, low = raw_thread_pointer() - TP_OFFSET + sizeof(Block) - STACK;
   if ((uint64_t)x - low < STACK) return fn(x);
   linux_raw_svc6(135 /* rt_sigprocmask */, SIG_SETMASK, (long)&all, (long)&before, 8, 0, 0);
   long r = raw_call_on(x, (low + PROC_STACK) & ~15ull, fn);

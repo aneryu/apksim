@@ -1043,9 +1043,11 @@ static __thread jmp_buf *beginning;
 static __thread void *exit_value;
 // Not FORTIFY's __longjmp_chk, which <setjmp.h> would take: it aborts for a thread that ends on a stack of its own, above.
 extern void unchecked_longjmp(struct __jmp_buf_tag *there, int value) __asm__("_longjmp") __attribute__((noreturn));
+void jt_alt_install(void);  // jnibridge_linux.c: alternate signal stack so stack overflows produce hs_err (issue 876)
 static void *thread_start(void *p) {
   ThreadStart s = *(ThreadStart *)p;
   free(p);
+  jt_alt_install();
   signals_begin(s.signals);
   jmp_buf here;
   if (_setjmp(here)) return exit_value;
@@ -1067,11 +1069,46 @@ static int s_pthread_create(pthread_t *t, void *a, void *(*fn)(void *), void *ar
 #else
   const pthread_attr_t *h = a;
 #endif
+  // Loaded ELF code sometimes requests tiny pthread stacks (16-128 KB, or halved by pthread hooks)
+  // sized for Android's small bionic syscall frames. On Linux, libdevicepaths.so open/openat frames
+  // (~24 KB) and glibc NSS/DNS calls can overflow small stacks. When no caller-supplied stack buffer
+  // is set, enforce a 1 MB virtual stack floor on a local copy so pthread_attr_getstacksize() on the
+  // caller's attribute stays unchanged.
+  enum { MIN_THREAD_STACK = 1024 * 1024 };
+  pthread_attr_t adj;
+  int use_adj = 0;
+  if (h) {
+    void *stack_addr = NULL;
+    size_t stack_size = 0;
+    if (pthread_attr_getstack(h, &stack_addr, &stack_size) == 0 && (stack_addr == NULL || (uintptr_t)stack_addr + stack_size == 0)) {
+      if (stack_size == 0) pthread_attr_getstacksize(h, &stack_size);
+      if (stack_size > 0 && stack_size < MIN_THREAD_STACK && pthread_attr_init(&adj) == 0) {
+        int iv = 0;
+        size_t sv = 0;
+        struct sched_param sp;
+        if (pthread_attr_getdetachstate(h, &iv) == 0) pthread_attr_setdetachstate(&adj, iv);
+        if (pthread_attr_getguardsize(h, &sv) == 0) pthread_attr_setguardsize(&adj, sv);
+        if (pthread_attr_getschedpolicy(h, &iv) == 0) pthread_attr_setschedpolicy(&adj, iv);
+        if (pthread_attr_getschedparam(h, &sp) == 0) pthread_attr_setschedparam(&adj, &sp);
+        if (pthread_attr_getinheritsched(h, &iv) == 0) pthread_attr_setinheritsched(&adj, iv);
+        if (pthread_attr_getscope(h, &iv) == 0) pthread_attr_setscope(&adj, iv);
+        if (pthread_attr_setstacksize(&adj, MIN_THREAD_STACK) == 0) {
+          use_adj = 1;
+        } else {
+          pthread_attr_destroy(&adj);
+        }
+      }
+    }
+  }
   ThreadStart *s = malloc(sizeof *s);
-  if (!s) return EAGAIN;
+  if (!s) {
+    if (use_adj) pthread_attr_destroy(&adj);
+    return EAGAIN;
+  }
   void *signals = signals_new_thread();
   *s = (ThreadStart){fn, arg, signals};
-  int r = pthread_create(t, h, thread_start, s);
+  int r = pthread_create(t, use_adj ? &adj : h, thread_start, s);
+  if (use_adj) pthread_attr_destroy(&adj);
   signals_made(signals, r ? 0 : *t, r);
   if (r) free(s);
   return r;
